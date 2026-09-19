@@ -382,9 +382,37 @@ details.learn-box[open] summary { margin-bottom: 10px; }
 }
 
 .app-footer {
-  text-align: center;
-  padding: 10px 0 34px;
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 18px 34px;
 }
+.ghost-btn.export-btn:hover { color: var(--accent-1); border-color: var(--accent-1); }
+
+.timer-row {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  margin: 2px 0 4px;
+  font-size: 0.85rem;
+  color: var(--text-dim);
+}
+.timer {
+  min-width: 68px;
+  text-align: center;
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--border-soft);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  transition: color .2s, background .2s, border-color .2s;
+}
+.timer.frozen { color: var(--text-dim); }
+.timer.slowish { color: var(--slow); background: var(--slow-soft); border-color: rgba(240, 180, 41, 0.45); }
 
 .pass-banner {
   background: var(--good-soft);

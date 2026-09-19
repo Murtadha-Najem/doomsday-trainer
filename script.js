@@ -165,11 +165,23 @@ function pickBestCandidate(genFn, k) {
   return candidates[0];
 }
 
-// يسجل نتيجة سؤال وحد: صح/غلط، وقته، ووسومه (نوع السنة/الشهر/فرق الأيام...).
-// يرجع true إذا الجواب كان بطيء نسبة لمتوسط وقتك بهالمرحلة.
-function recordAttempt(stageNum, tags, correct, timeMs, label) {
+const HISTORY_CAP = 2000;
+const SESSION_ID = Date.now().toString(36); // يميز كل فتحة للصفحة بملف التصدير
+
+// الحد الي فوقه الجواب يعتبر بطيء بهالمرحلة: أكثر من 1.6 ضعف متوسطك وفوق 4 ثواني.
+// null يعني لسه ما اجتمعت بيانات كافية (أقل من 3 أجوبة).
+function slowThresholdMs(stageNum) {
+  const st = insights.stageTime[stageNum];
+  if (!st || st.count < 3) return null;
+  return Math.max(4000, st.avgMs * 1.6);
+}
+
+// يسجل نتيجة سؤال وحد: صح/غلط، وقته، ووسومه (نوع السنة/الشهر/فرق الأيام...)،
+// والجواب الي اخترته والصحيح (للتصدير). يرجع true إذا الجواب كان بطيء.
+function recordAttempt(stageNum, tags, correct, timeMs, label, extra) {
+  const thr = slowThresholdMs(stageNum);
+  const isSlow = thr !== null && timeMs > thr;
   const st = insights.stageTime[stageNum] || (insights.stageTime[stageNum] = { avgMs: timeMs, count: 0 });
-  const isSlow = st.count >= 3 && timeMs > st.avgMs * 1.6 && timeMs > 4000;
   st.avgMs = st.count === 0 ? timeMs : st.avgMs * 0.85 + timeMs * 0.15;
   st.count += 1;
 
@@ -181,8 +193,10 @@ function recordAttempt(stageNum, tags, correct, timeMs, label) {
     if (isSlow) s.slow += 1;
   });
 
-  insights.history.unshift({ stage: stageNum, tags, correct, slow: isSlow, timeMs, label, ts: Date.now() });
-  if (insights.history.length > 300) insights.history.length = 300;
+  const rec = { stage: stageNum, tags, correct, slow: isSlow, timeMs, label, ts: Date.now(), sid: SESSION_ID };
+  if (extra) { rec.fields = extra.fields; rec.chosen = extra.chosen; rec.answer = extra.answer; }
+  insights.history.unshift(rec);
+  if (insights.history.length > HISTORY_CAP) insights.history.length = HISTORY_CAP;
   saveInsights();
   return isSlow;
 }
@@ -235,8 +249,9 @@ function renderInsights() {
       </details>`;
     return;
   }
-  const correctCount = insights.history.filter(h => h.correct).length;
-  const pct = Math.round(100 * correctCount / total);
+  const recent = insights.history.slice(0, 100);
+  const correctCount = recent.filter(h => h.correct).length;
+  const pct = Math.round(100 * correctCount / recent.length);
   const weak = topWeakTags(4);
   const recentWrong = insights.history.filter(h => !h.correct).slice(0, 4);
   const stageTimeLine = [1, 2, 3, 4, 5]
@@ -246,7 +261,7 @@ function renderInsights() {
 
   el.innerHTML = `
     <details class="learn-box insights-box" ${el.querySelector("details") && el.querySelector("details").open ? "open" : ""}>
-      <summary>📊 تحليل الأداء — ${pct}% صح من آخر ${total} سؤال</summary>
+      <summary>📊 تحليل الأداء — ${pct}% صح من آخر ${recent.length} سؤال</summary>
       ${weak.length
         ? `<p><b>وين تحتاج تركيز:</b> ${weak.map(w => `${tagLabel(w.tag)} <span class="tag-pct">(${weakTagNote(w)})</span>`).join("، ")}. راح يكررهم عليك أكثر بالأسئلة الجاية.</p>`
         : `<p>ما اكو نقطة ضعف واضحة هسه، مستواك متوازن.</p>`}
@@ -293,6 +308,7 @@ function renderNav(scrollToActive) {
 }
 
 function render() {
+  stopTimerLoop();
   renderNav(true);
   renderInsights();
   stageContainer.innerHTML = "";
@@ -357,7 +373,10 @@ function registerAnswer(stageNum, isCorrect) {
 // وقت عرض السؤال الحالي، ووسومه/تسميته لأجل السجل الذكي. عنصر وحيد لأنه
 // دايماً سؤال وحد ظاهر بنفس اللحظة.
 let questionStartedAt = 0;
-let currentMeta = { tags: [], label: "" };
+let pausedTotal = 0;
+let hiddenAt = 0;
+let timerInterval = null;
+let currentMeta = { tags: [], label: "", fields: {} };
 
 function feedbackText(isCorrect, isSlow, wrongText) {
   if (!isCorrect) return `✕ ${wrongText}`;
@@ -368,13 +387,151 @@ function feedbackClass(isCorrect, isSlow) {
   return isSlow ? "slow" : "good";
 }
 
+/* ---------------- المؤقت ---------------- */
+
+// الوقت المنقضي على السؤال الحالي، بدون الفترات الي كانت فيها التبويبة مخفية.
+function elapsedMs() {
+  const now = performance.now();
+  const hiddenNow = hiddenAt ? now - hiddenAt : 0;
+  return Math.max(0, now - questionStartedAt - pausedTotal - hiddenNow);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (timerInterval) hiddenAt = performance.now();
+  } else if (hiddenAt) {
+    pausedTotal += performance.now() - hiddenAt;
+    hiddenAt = 0;
+  }
+});
+
+function fmtTime(ms) {
+  const s = ms / 1000;
+  if (s >= 60) return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+  return `${s.toFixed(1)}ث`;
+}
+
+function timerHtml() {
+  return `<div class="timer-row"><span class="timer" id="timer" dir="ltr">0.0ث</span><span class="timer-avg" id="timerAvg"></span></div>`;
+}
+
+function stopTimerLoop() {
+  if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+}
+
+function tickTimer() {
+  const t = document.getElementById("timer");
+  if (!t) { stopTimerLoop(); return; }
+  const ms = elapsedMs();
+  t.textContent = fmtTime(ms);
+  const thr = slowThresholdMs(currentStage);
+  t.classList.toggle("slowish", thr !== null && ms > thr);
+}
+
+function startTimer() {
+  stopTimerLoop();
+  questionStartedAt = performance.now();
+  pausedTotal = 0;
+  hiddenAt = document.hidden ? questionStartedAt : 0;
+  const st = insights.stageTime[currentStage];
+  const avgEl = document.getElementById("timerAvg");
+  if (avgEl) avgEl.textContent = st && st.count >= 2 ? `متوسطك ${fmtTime(st.avgMs)}` : "";
+  const t = document.getElementById("timer");
+  if (t) t.className = "timer running";
+  tickTimer();
+  timerInterval = setInterval(tickTimer, 100);
+}
+
+// يوقف المؤقت ويثبت رقمه على الشاشة، ويرجع الوقت بالميلي ثانية.
+function stopTimer() {
+  const ms = elapsedMs();
+  stopTimerLoop();
+  const t = document.getElementById("timer");
+  if (t) { t.textContent = fmtTime(ms); t.className = "timer frozen"; }
+  return ms;
+}
+
+// خاتمة كل جواب: يوقف المؤقت ويسجل المحاولة مع اختيارك والجواب الصحيح.
+function finishQuestion(stageNum, isCorrect, chosen, answer) {
+  const timeMs = stopTimer();
+  const isSlow = recordAttempt(stageNum, currentMeta.tags, isCorrect, timeMs, currentMeta.label,
+    { fields: currentMeta.fields, chosen, answer });
+  const t = document.getElementById("timer");
+  if (t) t.classList.toggle("slowish", isSlow);
+  return isSlow;
+}
+
+/* ---------------- تصدير النتائج CSV ---------------- */
+
+function csvCell(v) {
+  if (v === undefined || v === null) return "";
+  const s = String(v);
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function pad2(n) { return String(n).padStart(2, "0"); }
+function localStamp(ts) {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+// صف لكل جواب، مرتب من الأقدم للأحدث. BOM بالأول حتى يفتح Excel العربي صح.
+function buildCsv() {
+  const header = ["date_time", "session", "n_in_session", "stage", "stage_name", "question", "correct",
+    "time_s", "slow", "chosen", "answer", "day_error", "year", "month", "month_name", "day", "century",
+    "decade", "leap", "anchor", "diff", "diff_abs", "doomsday", "tags"];
+  const rows = insights.history.slice().sort((a, b) => a.ts - b.ts);
+  const perSession = {};
+  const lines = [header.join(",")];
+  rows.forEach(h => {
+    const f = h.fields || {};
+    const sid = h.sid || "";
+    perSession[sid] = (perSession[sid] || 0) + 1;
+    const year = f.year !== undefined ? f.year : "";
+    const century = f.century !== undefined ? f.century : (year !== "" ? Math.floor(year / 100) * 100 : "");
+    const ci = DAY_NAMES.indexOf(h.chosen), ai = DAY_NAMES.indexOf(h.answer);
+    // فرق الأيام بين اختيارك والصحيح (من -3 إلى 3): +1 يعني اخترت اليوم الي بعده
+    const dayError = ci > 0 && ai > 0 ? ((((ci - ai) + 3) % 7) + 7) % 7 - 3 : "";
+    const cells = [
+      localStamp(h.ts), sid, perSession[sid], h.stage, STAGE_TITLES[h.stage], h.label, h.correct ? 1 : 0,
+      (h.timeMs / 1000).toFixed(2), h.slow ? 1 : 0, h.chosen, h.answer, dayError,
+      year, f.month !== undefined ? f.month : "", f.month ? MONTH_NAMES[f.month] : "",
+      f.day !== undefined ? f.day : "", century, year !== "" ? Math.floor(year / 10) * 10 : "",
+      year !== "" ? (isLeap(year) ? 1 : 0) : "", f.anchor !== undefined ? f.anchor : "",
+      f.diff !== undefined ? f.diff : "", f.diff !== undefined ? Math.abs(f.diff) : "",
+      f.doomsday ? DAY_NAMES[f.doomsday] : "", (h.tags || []).join("|"),
+    ];
+    lines.push(cells.map(csvCell).join(","));
+  });
+  return "﻿" + lines.join("\r\n");
+}
+
+function exportCsv() {
+  if (!insights.history.length) {
+    alert("ما اكو نتائج للتصدير بعد، جاوب على كم سؤال أول.");
+    return;
+  }
+  const blob = new Blob([buildCsv()], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const d = new Date();
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `doomsday-results-${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+document.getElementById("exportBtn").addEventListener("click", exportCsv);
+
 /* ---------------- المرحلة 1: كودات القرن ---------------- */
 
 const CENTURIES = [1600, 1700, 1800, 1900, 2000, 2100];
 
 function genStage1Candidate() {
   const century = CENTURIES[Math.floor(Math.random() * CENTURIES.length)];
-  return { century, tags: [`century:${century}`], label: `قرن ${century}` };
+  return { century, tags: [`century:${century}`], label: `قرن ${century}`, fields: { century } };
 }
 
 function buildStage1() {
@@ -392,6 +549,7 @@ function buildStage1() {
         <p class="formula-box">احفظها كسلسلة: <b>3، 1، -1، -3</b>، وتتكرر. رقم سالب يعني تطرحه من كود السنة بدل ما تزيده — ما اكو مشكلة، وأحياناً حتى تختصر عليك خطوة الـ mod بالآخر.</p>
       </details>
       ${progressBarHtml(1)}
+      ${timerHtml()}
       <div class="question-area" id="qArea"></div>
       <div class="feedback" id="feedback"></div>
       <div class="options-grid" id="optsArea"></div>
@@ -404,7 +562,7 @@ function buildStage1() {
 function askStage1Question() {
   const c = pickBestCandidate(genStage1Candidate, 5);
   const correct = centuryCode(c.century);
-  currentMeta = { tags: c.tags, label: c.label };
+  currentMeta = { tags: c.tags, label: c.label, fields: c.fields };
   document.getElementById("qArea").innerHTML = `
     <div class="question-prompt">قرن ${c.century}</div>
     <div class="question-sub">شنو كوده؟</div>`;
@@ -421,7 +579,7 @@ function askStage1Question() {
     btn.addEventListener("click", () => preserveScroll(() => handleStage1Answer(val, correct, btn, optsArea)));
     optsArea.appendChild(btn);
   });
-  questionStartedAt = performance.now();
+  startTimer();
 }
 
 function handleStage1Answer(chosen, correct, btn, optsArea) {
@@ -431,8 +589,7 @@ function handleStage1Answer(chosen, correct, btn, optsArea) {
   if (!isCorrect) {
     [...optsArea.children].forEach(b => { if (parseInt(b.textContent) === correct) b.classList.add("correct"); });
   }
-  const timeMs = performance.now() - questionStartedAt;
-  const isSlow = recordAttempt(1, currentMeta.tags, isCorrect, timeMs, currentMeta.label);
+  const isSlow = finishQuestion(1, isCorrect, chosen, correct);
   const fb = document.getElementById("feedback");
   fb.className = "feedback " + feedbackClass(isCorrect, isSlow);
   fb.textContent = feedbackText(isCorrect, isSlow, `غلط، الجواب ${correct}`);
@@ -447,7 +604,7 @@ function genStage2Candidate() {
   const year = 1900 + Math.floor(Math.random() * 200);
   const century = Math.floor(year / 100) * 100;
   const decade = Math.floor(year / 10) * 10;
-  return { year, tags: [`century:${century}`, `decade:${decade}s`], label: `سنة ${year}` };
+  return { year, tags: [`century:${century}`, `decade:${decade}s`], label: `سنة ${year}`, fields: { year } };
 }
 
 function buildStage2() {
@@ -463,6 +620,7 @@ function buildStage2() {
         <p>مثال: سنة 1994 → كود القرن (1900) = -3 → 5 − 3 = 2 → الاثنين، مباشرة بلا حتى حاجة لـ mod.</p>
       </details>
       ${progressBarHtml(2)}
+      ${timerHtml()}
       <div class="question-area" id="qArea"></div>
       <div class="feedback" id="feedback"></div>
       <div class="options-grid days" id="optsArea"></div>
@@ -475,7 +633,7 @@ function buildStage2() {
 function askStage2Question() {
   const c = pickBestCandidate(genStage2Candidate, 5);
   const dd = doomsdayOfYear(c.year);
-  currentMeta = { tags: c.tags, label: c.label };
+  currentMeta = { tags: c.tags, label: c.label, fields: c.fields };
   document.getElementById("qArea").innerHTML = `
     <div class="question-prompt">سنة ${c.year}</div>
     <div class="question-sub">شنو يوم الـ Doomsday لهاي السنة؟</div>`;
@@ -492,7 +650,7 @@ function askStage2Question() {
     btn.addEventListener("click", () => preserveScroll(() => handleStage2Answer(val, dd, c.year, btn, optsArea)));
     optsArea.appendChild(btn);
   });
-  questionStartedAt = performance.now();
+  startTimer();
 }
 
 function handleStage2Answer(chosen, dd, year, btn, optsArea) {
@@ -503,8 +661,7 @@ function handleStage2Answer(chosen, dd, year, btn, optsArea) {
     [...optsArea.children].forEach(b => { if (DAY_NAMES.indexOf(b.textContent) === dd.result) b.classList.add("correct"); });
   }
   const yy = year % 100;
-  const timeMs = performance.now() - questionStartedAt;
-  const isSlow = recordAttempt(2, currentMeta.tags, isCorrect, timeMs, currentMeta.label);
+  const isSlow = finishQuestion(2, isCorrect, DAY_NAMES[chosen], DAY_NAMES[dd.result]);
   const fb = document.getElementById("feedback");
   fb.className = "feedback " + feedbackClass(isCorrect, isSlow);
   fb.innerHTML = feedbackText(isCorrect, isSlow,
@@ -518,7 +675,7 @@ function handleStage2Answer(chosen, dd, year, btn, optsArea) {
 
 function genStage3Candidate() {
   const m = 1 + Math.floor(Math.random() * 12);
-  return { month: m, tags: [`month:${MONTH_NAMES[m]}`], label: MONTH_NAMES[m] };
+  return { month: m, tags: [`month:${MONTH_NAMES[m]}`], label: MONTH_NAMES[m], fields: { month: m, anchor: ANCHOR_DAYS[m - 1] } };
 }
 
 function buildStage3() {
@@ -544,6 +701,7 @@ function buildStage3() {
         </table>
       </details>
       ${progressBarHtml(3)}
+      ${timerHtml()}
       <div class="question-area" id="qArea"></div>
       <div class="feedback" id="feedback"></div>
       <div class="options-grid" id="optsArea"></div>
@@ -556,7 +714,7 @@ function buildStage3() {
 function askStage3Question() {
   const c = pickBestCandidate(genStage3Candidate, 5);
   const correct = ANCHOR_DAYS[c.month - 1];
-  currentMeta = { tags: c.tags, label: c.label };
+  currentMeta = { tags: c.tags, label: c.label, fields: c.fields };
   document.getElementById("qArea").innerHTML = `
     <div class="question-prompt">${MONTH_NAMES[c.month]}</div>
     <div class="question-sub">شنو تاريخه الثابت؟ (بدون احتساب استثناء الكبيسة)</div>`;
@@ -574,7 +732,7 @@ function askStage3Question() {
     btn.addEventListener("click", () => preserveScroll(() => handleStage3Answer(val, correct, btn, optsArea)));
     optsArea.appendChild(btn);
   });
-  questionStartedAt = performance.now();
+  startTimer();
 }
 
 function handleStage3Answer(chosen, correct, btn, optsArea) {
@@ -584,8 +742,7 @@ function handleStage3Answer(chosen, correct, btn, optsArea) {
   if (!isCorrect) {
     [...optsArea.children].forEach(b => { if (parseInt(b.textContent) === correct) b.classList.add("correct"); });
   }
-  const timeMs = performance.now() - questionStartedAt;
-  const isSlow = recordAttempt(3, currentMeta.tags, isCorrect, timeMs, currentMeta.label);
+  const isSlow = finishQuestion(3, isCorrect, chosen, correct);
   const fb = document.getElementById("feedback");
   fb.className = "feedback " + feedbackClass(isCorrect, isSlow);
   fb.textContent = feedbackText(isCorrect, isSlow, `غلط، الجواب ${correct}`);
@@ -605,6 +762,7 @@ function genStage4Candidate() {
   const diff = day - anchor;
   return {
     month, anchor, doomsday, day, diff,
+    fields: { month, day, anchor, diff, doomsday },
     tags: [`month:${MONTH_NAMES[month]}`, `diffMag:${diffBucket(diff)}`, `diffDir:${diffDir(diff)}`],
     label: `${day} ${MONTH_NAMES[month]} (Doomsday ${DAY_NAMES[doomsday]})`,
   };
@@ -621,6 +779,7 @@ function buildStage4() {
         <p>مثال: Doomsday = الجمعة، أيلول ثابته 5، والمطلوب 18 أيلول. 18 − 5 = 13 يوم = أسبوع و6 أيام. الجمعة + 6 = الخميس.</p>
       </details>
       ${progressBarHtml(4)}
+      ${timerHtml()}
       <div class="question-area" id="qArea"></div>
       <div class="feedback" id="feedback"></div>
       <div class="options-grid days" id="optsArea"></div>
@@ -633,7 +792,7 @@ function buildStage4() {
 function askStage4Question() {
   const c = pickBestCandidate(genStage4Candidate, 5);
   const correct = addDaysToWeekday(c.doomsday, c.diff);
-  currentMeta = { tags: c.tags, label: c.label };
+  currentMeta = { tags: c.tags, label: c.label, fields: c.fields };
   document.getElementById("qArea").innerHTML = `
     <div class="question-prompt">Doomsday = ${DAY_NAMES[c.doomsday]}، ثابت ${MONTH_NAMES[c.month]} = ${c.anchor}</div>
     <div class="question-sub">شنو يوم ${c.day} ${MONTH_NAMES[c.month]}؟</div>`;
@@ -650,7 +809,7 @@ function askStage4Question() {
     btn.addEventListener("click", () => preserveScroll(() => handleStage4Answer(val, correct, c.day, c.anchor, c.diff, btn, optsArea)));
     optsArea.appendChild(btn);
   });
-  questionStartedAt = performance.now();
+  startTimer();
 }
 
 function handleStage4Answer(chosen, correct, day, anchor, diff, btn, optsArea) {
@@ -660,8 +819,7 @@ function handleStage4Answer(chosen, correct, day, anchor, diff, btn, optsArea) {
   if (!isCorrect) {
     [...optsArea.children].forEach(b => { if (DAY_NAMES.indexOf(b.textContent) === correct) b.classList.add("correct"); });
   }
-  const timeMs = performance.now() - questionStartedAt;
-  const isSlow = recordAttempt(4, currentMeta.tags, isCorrect, timeMs, currentMeta.label);
+  const isSlow = finishQuestion(4, isCorrect, DAY_NAMES[chosen], DAY_NAMES[correct]);
   const fb = document.getElementById("feedback");
   fb.className = "feedback " + feedbackClass(isCorrect, isSlow);
   fb.innerHTML = feedbackText(isCorrect, isSlow, `غلط. ${day} − ${anchor} = ${diff} يوم عن الـ Doomsday → ${DAY_NAMES[correct]}`);
@@ -681,6 +839,7 @@ function genStage5Candidate() {
   const decade = Math.floor(year / 10) * 10;
   return {
     day, month, year, calc,
+    fields: { year, month, day, anchor: calc.anchor, diff: calc.diff, doomsday: calc.doomsday },
     tags: [
       `century:${century}`, `decade:${decade}s`, `leap:${isLeap(year) ? "كبيسة" : "عادية"}`,
       `month:${MONTH_NAMES[month]}`, `diffMag:${diffBucket(calc.diff)}`, `diffDir:${diffDir(calc.diff)}`,
@@ -696,6 +855,7 @@ function buildStage5() {
       <h2>المرحلة 5 — الاختبار الشامل</h2>
       <p>هسه احسب اليوم كامل من الصفر: كود السنة والقرن، الـ Doomsday، التاريخ الثابت للشهر، والعد للتاريخ المطلوب.</p>
       ${progressBarHtml(5)}
+      ${timerHtml()}
       <div class="question-area" id="qArea"></div>
       <div class="feedback" id="feedback"></div>
       <div class="options-grid days" id="optsArea"></div>
@@ -708,7 +868,7 @@ function buildStage5() {
 
 function askStage5Question() {
   const c = pickBestCandidate(genStage5Candidate, 6);
-  currentMeta = { tags: c.tags, label: c.label };
+  currentMeta = { tags: c.tags, label: c.label, fields: c.fields };
   document.getElementById("qArea").innerHTML = `
     <div class="question-prompt">${c.day} ${MONTH_NAMES[c.month]} ${c.year}</div>
     <div class="question-sub">شنو يوم الأسبوع؟</div>`;
@@ -727,7 +887,7 @@ function askStage5Question() {
     btn.addEventListener("click", () => preserveScroll(() => handleStage5Answer(val, c.calc, c.day, c.month, c.year, btn, optsArea)));
     optsArea.appendChild(btn);
   });
-  questionStartedAt = performance.now();
+  startTimer();
 }
 
 function handleStage5Answer(chosen, calc, day, month, year, btn, optsArea) {
@@ -737,8 +897,7 @@ function handleStage5Answer(chosen, calc, day, month, year, btn, optsArea) {
   if (!isCorrect) {
     [...optsArea.children].forEach(b => { if (DAY_NAMES.indexOf(b.textContent) === calc.result) b.classList.add("correct"); });
   }
-  const timeMs = performance.now() - questionStartedAt;
-  const isSlow = recordAttempt(5, currentMeta.tags, isCorrect, timeMs, currentMeta.label);
+  const isSlow = finishQuestion(5, isCorrect, DAY_NAMES[chosen], DAY_NAMES[calc.result]);
   const fb = document.getElementById("feedback");
   fb.className = "feedback " + feedbackClass(isCorrect, isSlow);
   fb.textContent = feedbackText(isCorrect, isSlow, "غلط، شوف التفصيل تحت");
